@@ -1,6 +1,7 @@
 use pixelfixer::{autocorr, core, reconstruct, runlengths, selfsim};
 
 /// Peak working-set size (bytes) of this process, via psapi.
+#[cfg(windows)]
 fn peak_rss() -> u64 {
     #[repr(C)]
     struct Pmc {
@@ -29,6 +30,24 @@ fn peak_rss() -> u64 {
             0
         }
     }
+}
+
+#[cfg(not(windows))]
+fn peak_rss() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kb: u64 = rest
+                .trim()
+                .split_whitespace()
+                .next()
+                .unwrap_or("0")
+                .parse()
+                .unwrap_or(0);
+            return kb * 1024;
+        }
+    }
+    0
 }
 
 fn main() {
@@ -83,9 +102,14 @@ fn main() {
             if w.min(h) < 16 {
                 fail("image too small (min side 16px)");
             }
-            if w * h > 4_000_000 {
-                fail(&format!("image too large ({:.1}MP > 4MP limit)",
-                              (w * h) as f64 / 1e6));
+            let max_mp: f64 = std::env::var("PIXELFIXER_MAX_MP")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .filter(|m| *m > 0.0)
+                .unwrap_or(4.0);
+            if (w * h) as f64 > max_mp * 1e6 {
+                fail(&format!("image too large ({:.1}MP > {:.1}MP limit)",
+                              (w * h) as f64 / 1e6, max_mp));
             }
             let t0 = std::time::Instant::now();
             let d = if mode == "fast" {
