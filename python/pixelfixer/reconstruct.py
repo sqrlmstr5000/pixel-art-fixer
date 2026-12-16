@@ -268,7 +268,8 @@ def adaptive_k(rgba: np.ndarray, lo: int = 16, hi: int = 48,
 
 
 def two_stage_pack(rgba: np.ndarray, cols: int, rows: int,
-                   k_colors: int = 0) -> np.ndarray:
+                   k_colors: int = 0, cell_color: str = "mean",
+                   palette_snap: bool = False) -> np.ndarray:
     """Two-stage reconstruction on a regular even grid.
 
     Stage 1 (STRUCTURE): quantise the image to a small palette and let each
@@ -280,11 +281,19 @@ def two_stage_pack(rgba: np.ndarray, cols: int, rows: int,
     winning label (a centre-weighted mean of just those pixels). So a boundary
     cell picks 'outline' cleanly, then gets the TRUE outline colour - crisp
     lines AND accurate, un-clamped colours (rare colours survive).
+
+    cell_color: "mean" (default; centre-weighted mean of winning-label
+        pixels - parity with the Rust port) or "mode" (per-cell exact-colour
+        mode vote with centre weights, falling back to the label-mean when
+        the mode is weak - crisper on clean sources, skip on heavy JPEG
+        noise).
+    palette_snap: snap the final cell colours to the nearest k-means palette
+        centre -> a cohesive limited palette (true pixel-art look).
     """
     from .quantize import kmeans_quantize
     h, w = rgba.shape[:2]
     K = k_colors if k_colors > 0 else adaptive_k(rgba)
-    _, labels, _ = kmeans_quantize(rgba, k=K)
+    _, labels, centers = kmeans_quantize(rgba, k=K)
     lab = labels.reshape(-1).astype(np.int64)
     K = int(lab.max()) + 1
     n = cols * rows
@@ -318,6 +327,41 @@ def two_stage_pack(rgba: np.ndarray, cols: int, rows: int,
         mean = np.stack([np.bincount(cell, weights=rgb[:, c], minlength=n)
                          for c in range(3)], 1) / cnt[:, None]
         out[bad] = mean[bad]
+
+    if cell_color == "mode":
+        # per-cell exact-colour mode vote (5-bit bins, noise-tolerant):
+        # winner bin per cell by centre-weighted pixel count, then the mean
+        # colour of that bin's pixels (denoises within-bin JPEG jitter).
+        # Cells whose mode share is weak keep the label-mean colour above.
+        NB = 1 << 15
+        r8 = rgba[:, :, 0].reshape(-1).astype(np.int64)
+        g8 = rgba[:, :, 1].reshape(-1).astype(np.int64)
+        b8 = rgba[:, :, 2].reshape(-1).astype(np.int64)
+        key = ((r8 >> 3) << 10) | ((g8 >> 3) << 5) | (b8 >> 3)
+        uq, inv = np.unique(cell * NB + key, return_inverse=True)
+        id_cell = uq // NB
+        cnt_w = np.bincount(inv, weights=wgt)
+        cnt_p = np.bincount(inv)
+        # argmax per cell: highest weight first, smallest bin id on ties
+        srt = np.lexsort((id_cell, -cnt_w))
+        cells_sorted = id_cell[srt]
+        first = np.unique(cells_sorted, return_index=True)[1]
+        win_id = np.full(n, -1, np.int64)
+        win_id[cells_sorted[first]] = srt[first]
+        cell_p = np.maximum(np.bincount(cell, minlength=n), 1)
+        share = np.where(win_id >= 0, cnt_p[np.maximum(win_id, 0)] / cell_p, 0.0)
+        take = (win_id >= 0) & (share >= 0.35)
+        if take.any():
+            csum = np.stack([np.bincount(inv, weights=rgb[:, c] * wgt)
+                             for c in range(3)], 1)
+            mode_col = csum[np.maximum(win_id, 0)] \
+                / np.maximum(cnt_w[np.maximum(win_id, 0)], 1e-9)[:, None]
+            out[take] = mode_col[take]
+
+    if palette_snap and centers.shape[0] > 0:
+        cen = centers.astype(np.float64) / 255.0
+        d2 = ((out[:, None, :] - cen[None, :, :]) ** 2).sum(axis=2)
+        out = cen[np.argmin(d2, axis=1)]
 
     low = np.clip(np.rint(out * 255), 0, 255).astype(np.uint8).reshape(rows, cols, 3)
     if rgba.shape[2] == 4:

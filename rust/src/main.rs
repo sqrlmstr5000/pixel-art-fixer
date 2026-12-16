@@ -54,7 +54,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!("usage: pixelfixer <command> ...");
-        eprintln!("  process    <image> <out.png> [full|fast]  detect + reconstruct (default full)");
+        eprintln!("  process    <image> <out.png> [full|fast] [legacy] [modecolor] [snap]");
         eprintln!("  fast       <image...>                   fast consensus detection, JSON per line");
         eprintln!("  recon      <image> <sx> <sy> <cols> <rows> <out.png> [dark]");
         eprintln!("  autocorr   <image...>                   single-channel detection (debug)");
@@ -84,11 +84,16 @@ fn main() {
             }
         }
         "process" => {
-            // process <image> <out.png> [full|fast] : detect + reconstruct.
-            // Full mode is the default (production setting).
+            // process <image> <out.png> [full|fast] [legacy] [modecolor] [snap]
+            // Full mode is the default (production setting); only a literal
+            // "fast" at position 4 selects fast mode, anything else (extra
+            // flags included) falls back to full.
             let path = &args[2];
             let out_path = &args[3];
-            let mode = args.get(4).map(|s| s.as_str()).unwrap_or("full");
+            let mode = match args.get(4).map(|s| s.as_str()) {
+                Some("fast") => "fast",
+                _ => "full",
+            };
             let fail = |msg: &str| -> ! {
                 eprintln!("{{\"file\": {:?}, \"error\": {:?}}}", path, msg);
                 std::process::exit(1);
@@ -121,19 +126,28 @@ fn main() {
             let t0 = std::time::Instant::now();
             // default: two-stage packing (quantise-for-structure +
             // original-pixels-for-colour, adaptive K). Pass "legacy" for the
-            // old mode-vote reconstruction.
+            // old mode-vote reconstruction. "modecolor" = per-cell exact-
+            // colour mode vote (crisper on clean sources); "snap" = snap
+            // colours to the detected palette (cohesive limited palette).
+            let mode_color = args.iter().any(|s| s == "modecolor");
+            let snap = args.iter().any(|s| s == "snap");
             let r = if args.iter().any(|s| s == "legacy") {
                 reconstruct::reconstruct(
                     img.as_raw(), w, h, d.step_x, d.step_y,
                     d.cols as usize, d.rows as usize, false, false,
                 )
             } else {
-                reconstruct::two_stage_pack(
+                reconstruct::two_stage_pack_opts(
                     img.as_raw(), w, h, d.cols as usize, d.rows as usize, 0,
+                    mode_color, snap,
                 )
             };
             let recon_s = t0.elapsed().as_secs_f64();
-            let buf = match image::RgbaImage::from_raw(r.cols as u32, r.rows as u32, r.rgba) {
+            // save at the exact original input size (nearest-neighbour
+            // upscale of the native grid), mirroring detector/api.py
+            let full = reconstruct::upscale_to_original(&r, w, h);
+            let buf = match image::RgbaImage::from_raw(w as u32, h as u32, full)
+            {
                 Some(b) => b,
                 None => fail("internal: reconstruction buffer size mismatch"),
             };

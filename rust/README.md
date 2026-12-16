@@ -18,7 +18,7 @@ Deps: `image` (PNG/JPEG), `rustfft`, `rayon`.
 ## Commands
 
 ```
-pixelfixer process    <image> <out.png> [full|fast] [legacy]  # detect + reconstruct
+pixelfixer process    <image> <out.png> [full|fast] [legacy] [modecolor] [snap]
 pixelfixer fast       <image...>            # fast-mode detection, JSON per line
 pixelfixer full       <image...>            # full-mode detection (arbitration)
 pixelfixer recon      <image> <sx> <sy> <cols> <rows> <out.png> [dark] [palette]
@@ -31,8 +31,23 @@ pixelfixer selfsim    <image...>            # single channel (debug)
 (`two_stage_pack`): quantise-for-structure (crisp lines) then color each cell
 from the original pixels of its winning label (accurate colors, no palette
 loss), on a regular even grid with adaptive K. Pass `legacy` for the old
-grid-cut / mode-pool reconstructor. Prints one JSON line: cols/rows/steps/
-consensus/mode/detect_s/recon_s/peak_rss_mb.
+detection grid-cut / mode-pool reconstructor. Quality options: `modecolor`
+(per-cell exact-colour mode vote with centre weights — crisper on clean
+sources; cells with a weak mode share keep the winning-label mean) and
+`snap` (snap final cell colours to the nearest k-means palette centre —
+cohesive limited palette, the true pixel-art look). The output PNG is written
+at the **exact original image size** (nearest-neighbour upscale of the native
+cols x rows grid via `reconstruct::upscale_to_original`, mirroring
+`detector/api.py`); the printed JSON still reports the native cols/rows.
+Prints one JSON line: cols/rows/steps/consensus/mode/detect_s/recon_s/peak_rss_mb.
+
+Library note: `two_stage_pack` / `reconstruct` still return the native
+cols x rows grid in `ReconOut` (that is what the pixel-exact verification
+compares). Call `reconstruct::upscale_to_original(&out, w, h)` to get a
+full-size RGBA buffer. For the quality options use
+`reconstruct::two_stage_pack_opts(rgba, w, h, cols, rows, k_colors,
+mode_color, palette_snap)` (mirrors `detector/api.py`'s `cell_color="mode"`
+and `palette_snap=True`); `two_stage_pack` delegates with both off.
 
 ## What is ported
 

@@ -785,13 +785,24 @@ pub fn reconstruct(
 /// winning label -> crisp lines AND accurate, un-clamped colours.
 pub fn two_stage_pack(rgba: &[u8], w: usize, h: usize, cols: usize, rows: usize,
                       k_colors: usize) -> ReconOut {
+    two_stage_pack_opts(rgba, w, h, cols, rows, k_colors, false, false)
+}
+
+/// Quality options for two-stage packing (mirrors detector/api.py):
+/// - mode_color: per-cell exact-colour mode vote (5-bit bins, centre
+///   weights); cells whose mode share is weak (< 0.35 pixel share) keep the
+///   winning-label mean colour. Crisper on clean sources.
+/// - palette_snap: snap final cell colours to the nearest k-means centre
+///   -> cohesive limited palette (true pixel-art look).
+pub fn two_stage_pack_opts(rgba: &[u8], w: usize, h: usize, cols: usize, rows: usize,
+                           k_colors: usize, mode_color: bool, palette_snap: bool) -> ReconOut {
     let k_req = if k_colors > 0 {
         k_colors
     } else {
         crate::kmeans::adaptive_k(rgba, w, h, 16, 48, 0.003)
     };
-    let (labels, kc) = crate::kmeans::kmeans_labels(rgba, w, h, k_req);
-    let kc = kc.max(1);
+    let (labels, centers) = crate::kmeans::kmeans_labels_with_centers(rgba, w, h, k_req);
+    let kc = centers.len().max(1);
     let n = cols * rows;
     let cw = w as f64 / cols as f64;
     let ch = h as f64 / rows as f64;
@@ -873,6 +884,7 @@ pub fn two_stage_pack(rgba: &[u8], w: usize, h: usize, cols: usize, rows: usize,
     }
 
     let mut out_rgba = vec![0u8; n * 4];
+    let mut colors: Vec<[f64; 3]> = Vec::with_capacity(n);
     for c in 0..n {
         let color = if selcnt[c] >= 0.5 && wden[c] > 1e-9 {
             [csum[c][0] / wden[c], csum[c][1] / wden[c], csum[c][2] / wden[c]]
@@ -880,10 +892,110 @@ pub fn two_stage_pack(rgba: &[u8], w: usize, h: usize, cols: usize, rows: usize,
             let cc = cnt[c].max(1.0);
             [msum[c][0] / cc, msum[c][1] / cc, msum[c][2] / cc]
         };
-        for ch in 0..3 {
-            out_rgba[c * 4 + ch] = pyround(color[ch] * 255.0).clamp(0.0, 255.0) as u8;
-        }
+        colors.push(color);
         out_rgba[c * 4 + 3] = if asum[c] / cnt[c].max(1.0) > 0.5 { 255 } else { 0 };
     }
+
+    if mode_color {
+        // per-cell exact-colour mode vote (5-bit bins, noise-tolerant):
+        // winner bin per cell by centre-weighted pixel count, then the mean
+        // colour of that bin's pixels (denoises within-bin JPEG jitter).
+        // Cells whose mode share is weak keep the label-mean colour above.
+        use std::collections::HashMap;
+        const NB: u64 = 1 << 15;
+        // [weighted count, pixel count, weighted r, g, b sums]
+        let mut bins: HashMap<u64, [f64; 5]> = HashMap::new();
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let p = i * 4;
+                let cell = (iys[y] * cols + ixs[x]) as u64;
+                let key = (((rgba[p] >> 3) as u64) << 10)
+                    | (((rgba[p + 1] >> 3) as u64) << 5)
+                    | ((rgba[p + 2] >> 3) as u64);
+                let comp = cell * NB + key;
+                let wgt = wys[y] * wxs[x] + 1e-4;
+                let e = bins.entry(comp).or_insert([0.0; 5]);
+                e[0] += wgt;
+                e[1] += 1.0;
+                e[2] += rgba[p] as f64 / 255.0 * wgt;
+                e[3] += rgba[p + 1] as f64 / 255.0 * wgt;
+                e[4] += rgba[p + 2] as f64 / 255.0 * wgt;
+            }
+        }
+        // winner bin per cell: highest weighted count, smallest bin id on
+        // ties (sorting by comp groups bins by cell ascending)
+        let mut entries: Vec<(u64, [f64; 5])> = bins.into_iter().collect();
+        entries.sort_by_key(|e| e.0);
+        let mut best_w = vec![f64::NEG_INFINITY; n];
+        let mut best_id = vec![usize::MAX; n];
+        for (idx, (comp, e)) in entries.iter().enumerate() {
+            let cell = (comp / NB) as usize;
+            if e[0] > best_w[cell] {
+                best_w[cell] = e[0];
+                best_id[cell] = idx;
+            }
+        }
+        for c in 0..n {
+            if best_id[c] == usize::MAX {
+                continue;
+            }
+            let (_, e) = &entries[best_id[c]];
+            let share = e[1] / cnt[c].max(1.0);
+            if share < 0.35 || e[0] <= 1e-9 {
+                continue;
+            }
+            colors[c] = [e[2] / e[0], e[3] / e[0], e[4] / e[0]];
+        }
+    }
+
+    if palette_snap && !centers.is_empty() {
+        let cen: Vec<[f64; 3]> = centers
+            .iter()
+            .map(|c| [c[0] as f64 / 255.0, c[1] as f64 / 255.0, c[2] as f64 / 255.0])
+            .collect();
+        for c in 0..n {
+            let mut best = 0usize;
+            let mut bd = f64::INFINITY;
+            for (ci, cc) in cen.iter().enumerate() {
+                let d = (colors[c][0] - cc[0]).powi(2)
+                    + (colors[c][1] - cc[1]).powi(2)
+                    + (colors[c][2] - cc[2]).powi(2);
+                if d < bd {
+                    bd = d;
+                    best = ci;
+                }
+            }
+            colors[c] = cen[best];
+        }
+    }
+
+    for c in 0..n {
+        for ch in 0..3 {
+            out_rgba[c * 4 + ch] = pyround(colors[c][ch] * 255.0).clamp(0.0, 255.0) as u8;
+        }
+    }
     ReconOut { rgba: out_rgba, cols, rows }
+}
+
+/// Nearest-neighbour upscale of a reconstruction back to the exact original
+/// image size (w x h), using the same even-grid pixel->cell mapping
+/// `two_stage_pack` used, so every original pixel gets the colour of the cell
+/// it was assigned to. Mirrors detector/api.py's output contract.
+pub fn upscale_to_original(low: &ReconOut, w: usize, h: usize) -> Vec<u8> {
+    let (cols, rows) = (low.cols, low.rows);
+    if (cols, rows) == (w, h) {
+        return low.rgba.clone();
+    }
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let iy = ((y * rows) / h).min(rows - 1);
+        for x in 0..w {
+            let ix = ((x * cols) / w).min(cols - 1);
+            let src = (iy * cols + ix) * 4;
+            let dst = (y * w + x) * 4;
+            out[dst..dst + 4].copy_from_slice(&low.rgba[src..src + 4]);
+        }
+    }
+    out
 }

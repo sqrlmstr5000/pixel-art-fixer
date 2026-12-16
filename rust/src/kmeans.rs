@@ -238,9 +238,11 @@ pub fn adaptive_k(rgba: &[u8], w: usize, h: usize, lo: usize, hi: usize,
     k.clamp(lo, hi)
 }
 
-/// k-means (sample for centroids, then assign every pixel) -> (labels, K).
-/// Used by two-stage packing for the STRUCTURE quantisation.
-pub fn kmeans_labels(rgba: &[u8], w: usize, h: usize, k: usize) -> (Vec<u32>, usize) {
+/// k-means (sample for centroids, then assign every pixel)
+/// -> (labels, centers). Centers are in 0..255 scale (f32, RGB).
+pub fn kmeans_labels_with_centers(
+    rgba: &[u8], w: usize, h: usize, k: usize,
+) -> (Vec<u32>, Vec<[f32; 3]>) {
     use rayon::prelude::*;
     let n = w * h;
     let opaque: Vec<usize> = (0..n).filter(|&i| rgba[i * 4 + 3] > 0).collect();
@@ -255,7 +257,6 @@ pub fn kmeans_labels(rgba: &[u8], w: usize, h: usize, k: usize) -> (Vec<u32>, us
         .collect();
     let k_eff = k.min(sample.len()).max(1);
     let centers = kmeans(&sample, k_eff, 15, 0.5, 1, 42);
-    let kc = centers.len();
     let labels: Vec<u32> = (0..n)
         .into_par_iter()
         .map(|i| {
@@ -272,5 +273,12 @@ pub fn kmeans_labels(rgba: &[u8], w: usize, h: usize, k: usize) -> (Vec<u32>, us
             best
         })
         .collect();
-    (labels, kc)
+    (labels, centers)
+}
+
+/// k-means (sample for centroids, then assign every pixel) -> (labels, K).
+/// Used by two-stage packing for the STRUCTURE quantisation.
+pub fn kmeans_labels(rgba: &[u8], w: usize, h: usize, k: usize) -> (Vec<u32>, usize) {
+    let (labels, centers) = kmeans_labels_with_centers(rgba, w, h, k);
+    (labels, centers.len())
 }

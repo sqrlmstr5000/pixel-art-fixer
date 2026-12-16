@@ -14,7 +14,8 @@ result dict:
     step_x, step_y        detected cell size (px)
     consensus             decision path (fast:… / arbitrated / fastmode:…)
     confidence            "high" | "medium" | "low"
-    png                   reconstructed pixel art, PNG bytes (RGBA)
+    png                   reconstructed pixel art, PNG bytes (RGBA),
+                          upscaled to the exact original input size
     detect_s, recon_s     stage timings
 """
 
@@ -50,9 +51,16 @@ def _load(image) -> np.ndarray:
 def process(image, mode: str = "full", low_memory: bool = False,
             dark_stroke: bool = False, palette_snap: bool = False,
             two_stage: bool = True, k_colors: int = 0,
+            cell_color: str = "mean",
             force_step: float | None = None,
             return_png: bool = True) -> dict:
-    """image: PNG/JPG bytes or uint8 ndarray. See module docstring."""
+    """image: PNG/JPG bytes or uint8 ndarray. See module docstring.
+
+    cell_color: "mean" (default) or "mode" - per-cell exact-colour mode
+        vote, crisper on clean sources.
+    palette_snap: snap cell colours to the detected k-means palette
+        (cohesive limited palette). Applies to both reconstruction paths.
+    """
     rgba = _load(image)
     h, w = rgba.shape[:2]
     if min(h, w) < MIN_SIDE:
@@ -78,7 +86,8 @@ def process(image, mode: str = "full", low_memory: bool = False,
     if two_stage:
         # default: quantise-for-structure + original-pixels-for-colour on a
         # regular even grid (crisp lines, accurate colours, no palette loss)
-        low = two_stage_pack(rgba, r["cols"], r["rows"], k_colors=k_colors)
+        low = two_stage_pack(rgba, r["cols"], r["rows"], k_colors=k_colors,
+                             cell_color=cell_color, palette_snap=palette_snap)
     else:
         low = reconstruct(rgba, r["step_x"], r["step_y"], r["cols"], r["rows"],
                           color="mode", palette_snap=palette_snap,
@@ -92,6 +101,16 @@ def process(image, mode: str = "full", low_memory: bool = False,
         confidence = "medium"
     else:
         confidence = "low"
+
+    # reconstructors return the native rows x cols grid; scale it back to the
+    # exact original size with nearest-neighbour, using the same even-grid
+    # pixel->cell mapping the reconstruction used so every original pixel gets
+    # the colour of the cell it was assigned to
+    cols, rows = r["cols"], r["rows"]
+    if (rows, cols) != (h, w):
+        ix = np.clip((np.arange(w) * cols) // w, 0, cols - 1)
+        iy = np.clip((np.arange(h) * rows) // h, 0, rows - 1)
+        low = low[iy[:, None], ix[None, :]]
 
     out = {
         "cols": int(r["cols"]), "rows": int(r["rows"]),
